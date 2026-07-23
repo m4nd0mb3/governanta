@@ -1,0 +1,112 @@
+version: "3.9"
+
+# Shared config for all backend services
+x-backend: &backend
+  build: ./backend
+  image: hub.telcox.ao/governanta/api:latest
+  env_file: ./backend/.env
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+
+  # ── Infrastructure ──────────────────────────────────────────────────────────
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: governanta_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB}
+      POSTGRES_USER:     ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: governanta_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Backend ─────────────────────────────────────────────────────────────────
+
+  api:
+    <<: *backend
+    container_name: governanta_api
+    volumes:
+      - uploads_data:/app/uploads
+    # entrypoint.sh runs `alembic upgrade head` before starting uvicorn
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  worker:
+    <<: *backend
+    container_name: governanta_worker
+    depends_on:
+      api:
+        condition: service_healthy
+    command: >
+      celery -A app.core.celery_app worker
+      --loglevel=info
+      -Q default,notifications,reports
+      --concurrency=2
+
+  beat:
+    <<: *backend
+    container_name: governanta_beat
+    depends_on:
+      worker:
+        condition: service_started
+    command: celery -A app.core.celery_app beat --loglevel=info
+
+  flower:
+    <<: *backend
+    container_name: governanta_flower
+    depends_on:
+      worker:
+        condition: service_started
+    ports:
+      - "5555:5555"
+    command: celery -A app.core.celery_app flower --port=5555
+
+  # ── Frontend ────────────────────────────────────────────────────────────────
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: /api/v1
+    image: hub.telcox.ao/governanta/frontend:latest
+    container_name: governanta_frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
+  uploads_data:

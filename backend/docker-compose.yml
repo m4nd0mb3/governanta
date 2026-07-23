@@ -1,0 +1,72 @@
+version: "3.9"
+
+# Dev-only compose — for running the backend stack locally without the frontend.
+# For full production deploy use docker-compose.yml at the repo root.
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: governanta_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB:-governanta}
+      POSTGRES_USER:     ${POSTGRES_USER:-governanta}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-senha_segura}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-governanta}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: governanta_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+
+  api:
+    build: .
+    container_name: governanta_api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    env_file: .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./uploads:/app/uploads
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  worker:
+    build: .
+    container_name: governanta_worker
+    restart: unless-stopped
+    depends_on:
+      - api
+      - redis
+    env_file: .env
+    command: celery -A app.core.celery_app worker --loglevel=info -Q default,notifications,reports
+
+  beat:
+    build: .
+    container_name: governanta_beat
+    restart: unless-stopped
+    depends_on:
+      - worker
+    env_file: .env
+    command: celery -A app.core.celery_app beat --loglevel=info
+
+volumes:
+  postgres_data:
+  redis_data:
